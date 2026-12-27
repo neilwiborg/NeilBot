@@ -7,6 +7,7 @@ from typing import cast
 import discord
 import yt_dlp
 from discord import FFmpegPCMAudio
+from discord.channel import VocalGuildChannel
 from discord.ext import commands
 
 from neilbot.cogs._downloader import Downloader
@@ -87,15 +88,15 @@ class Player(commands.Cog):
         self,
         ctx: discord.ApplicationContext,
         serverID: int,
-        voice_client: discord.VoiceClient,
+        voice_client: discord.voice.VoiceClient,
     ) -> None:
         """Play the songs in the queue.
 
         Args:
             ctx (discord.ApplicationContext): the Discord application context
             serverID (int): the ID for the server to play audio in
-            voice_client (discord.VoiceClient): the voice client for the server to play
-            audio in
+            voice_client (discord.voice.VoiceClient): the voice client for the server
+            to play audio in
         """
         song = None
         # obtain a mutex lock because we need to modify the queue and currentSong
@@ -227,9 +228,19 @@ class Player(commands.Cog):
         message = await self._show_queue_helper(ctx)
         await ctx.respond(message)
 
+    async def _requester_voice_channel(
+        self, ctx: discord.ApplicationContext
+    ) -> VocalGuildChannel | None:
+        """Require the requester to be in voice, even if the bot is connected."""
+        voice = ctx.author.voice if isinstance(ctx.author, discord.Member) else None
+        if voice and voice.channel:
+            return voice.channel
+        await ctx.respond("Please join a voice channel first!")
+        return None
+
     async def _connect_to_voice(
         self, ctx: discord.ApplicationContext
-    ) -> discord.VoiceChannel | None:
+    ) -> VocalGuildChannel | None:
         """Connects the bot to the voice channel the user is in.
 
         If the bot successfully joins a voice channel, a reference to the joined
@@ -242,13 +253,10 @@ class Player(commands.Cog):
             ctx (discord.ApplicationContext): the Discord application context
 
         Returns:
-            discord.VoiceChannel | None: The joined channel, or None if the bot was
-            unable to connect.
+            The joined voice channel, or None if the bot was unable to connect.
         """
-        # check if the member is connected to a voice channel
-        if ctx.author.voice and ctx.author.voice.channel:
-            # get the voice channel the member is connected to
-            channel = ctx.author.voice.channel
+        channel = await self._requester_voice_channel(ctx)
+        if channel:
             try:
                 # attempt to connect to the same voice channel as the member
                 await channel.connect()
@@ -260,8 +268,6 @@ class Player(commands.Cog):
                 await ctx.respond(
                     f"Unable to connect to {channel.name}, please try again later"
                 )
-        else:
-            await ctx.respond("Please join a voice channel first!")
 
         return None
 
@@ -360,35 +366,34 @@ class Player(commands.Cog):
         # give us 15 minutes instead of 3 seconds to respond
         await ctx.defer(ephemeral=False)
 
-        # get the server
         server = ctx.guild
-        # get all voice channels on the server
-        voice_channels = server.voice_channels
-
-        # the voice channel we found the bot in
-        botVoiceChannel = await self._getVoiceChannel(voice_channels)
-        # if the bot is not already connected, try to join the voice channel
-        if not botVoiceChannel:
-            await self._connect_to_voice(ctx)
-            botVoiceChannel = await self._getVoiceChannel(voice_channels)
+        if ctx.voice_client and ctx.voice_client.is_connected():
+            channel = await self._requester_voice_channel(ctx)
+        else:
+            channel = await self._connect_to_voice(ctx)
+        if not channel or not server:
+            return
 
         try:
             video: Downloader = YouTubeDownloader()
             await video.validateAndStoreURLOrSearch(url_or_search)
             if video:
+                # Either side may have left voice during the lookup.
+                if not await self._requester_voice_channel(ctx):
+                    return
+                voice_client = ctx.voice_client
+                if not voice_client or not voice_client.is_connected():
+                    await ctx.respond("Error: not connected to voice channel")
+                    return
+
                 with self._queueLock:
                     self._songQueue[server.id].append(video)
 
-                # only play music if the bot is in or was able to join a voice channel
-                if botVoiceChannel:
-                    # get the server voice client
-                    voice_client = self._getVoiceClient(server)
-                    # check if a song is already playing
-                    if voice_client and not voice_client.is_playing():
-                        await ctx.respond("Starting to play queue...")
-                        await self._playSongQueue(ctx, server.id, voice_client)
-                    else:
-                        await ctx.respond("Song added to queue!")
+                if not voice_client.is_playing():
+                    await ctx.respond("Starting to play queue...")
+                    await self._playSongQueue(ctx, server.id, voice_client)
+                else:
+                    await ctx.respond("Song added to queue!")
             else:
                 await ctx.respond("Error: unable to find any matching videos")
         except yt_dlp.utils.DownloadError:
